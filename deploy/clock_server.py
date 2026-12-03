@@ -133,6 +133,8 @@ cors_headers += b'Access-Control-Allow-Methods: POST\n'
 cors_headers += b'Access-Control-Allow-Headers: Content-Type\n'
 
 
+REQUEST_TIMEOUT = 3.0  # seconds a client gets to send its request and to take the reply
+
 def start_server_loop(get_clock_values, update_colors, play_rainbow, send_message, on_loop, seconds_style):
     addr = socket.getaddrinfo('0.0.0.0', 80)[0][-1]
     s = socket.socket()
@@ -140,113 +142,112 @@ def start_server_loop(get_clock_values, update_colors, play_rainbow, send_messag
     s.bind(addr)
     s.listen(5)
     print('Listening on', addr)
-    time_string = "--:--"
 
     s.setblocking(False)
-    
+
     while True:
         readable, _, _ = select.select([s], [], [], .01)
 
         if readable:
-            conn, addr = s.accept()
-            print('Got a connection from', addr)
-
-            conn.setblocking(True)
-
             try:
-                request = conn.recv(1024)
+                conn, addr = s.accept()
             except OSError as e:
-                if e.args[0] == errno.EAGAIN or e.args[0] == errno.EWOULDBLOCK:
-                    print("No data to read.")
-                else:
-                    print(f"Error: {e}")
-            finally:
-                conn.setblocking(False)
-                
-            digit_color, colon_color, seconds_color, ampm_color, brightness, time_string, time_object = get_clock_values()
-#             h12, m, s, am_or_pm = time_object
-            current_values = {
-                "digit_color": digit_color,
-                "colon_color": colon_color,
-                "seconds_color": seconds_color,
-                "ampm_color": ampm_color,
-                "brightness": str(brightness),
-            }
-#             print("raw request: ", request)
-            if b"GET /favicon.ico" in request:
-                handle_favicon(conn)
-                continue
-            elif b"GET /styles.css" in request:
-                handle_css(conn)
-                continue
-            
-            elif b"GET /scripts.js" in request:
-                handle_script(conn)
-                continue
-            elif b"POST /submit" in request:
-                handle_submit(request, current_values, update_colors, time_object, conn)
-                continue
-            elif b"POST /refresh_time" in request:
-                handle_refresh_time(request, current_values, time_object, conn)
-                continue
-            elif b"POST /play_rainbow" in request:
-                handle_play_rainbow(conn, play_rainbow)
-                continue
-            elif b"POST /seconds_style" in request:
-                handle_seconds_style(conn, seconds_style)
-                continue
-            elif b"POST /get_time_check_records" in request:
-                handle_get_time_check_records(conn)
-                continue
-            elif b"POST /get_power_records" in request:
-                handle_get_power_records(conn)
-                continue
-            elif b"POST /get_error_log" in request:
-                handle_get_error_log(conn)
-                continue
-            elif b"POST /send_message" in request:
-                handle_send_message(request, send_message, conn)
-                continue
-            elif b"POST /get_device_info" in request:
-                handle_get_device_info(conn, wlan)
-                continue
-   
-                
-            # List of replacements
-            replacements = [
-                ("{{digit_color}}", rgb_to_hex(current_values["digit_color"])),
-                ("{{colon_color}}", rgb_to_hex(current_values["colon_color"])),
-                ("{{seconds_color}}", rgb_to_hex(current_values["seconds_color"])),
-                ("{{ampm_color}}", rgb_to_hex(current_values["ampm_color"])),
-                ("{{brightness}}", current_values["brightness"]),
-                ("{{h}}", time_object[0]),
-                ("{{m}}", time_object[1]),
-                ("{{s}}", time_object[2]),
-                ("{{am}}", time_object[3]),
-            ]
-
-            # Perform the replacements
-            rendered_html = html_page_body
-            for target, replacement in replacements:
-                rendered_html = rendered_html.replace(target, replacement)
-
-
-            response = b'HTTP/1.1 200 OK\n\n'
-            
-            gc.collect()
-            send_data(conn, response)
-            gc.collect()
-            send_data(conn, html_page_head)
-            gc.collect()
-            send_data(conn, rendered_html)
-            gc.collect()
-            send_data(conn, html_page_script)
-            gc.collect()
-            conn.close()
+                print(f"Accept failed: {e}")
+            else:
+                print('Got a connection from', addr)
+                # Whatever a client does, this loop must get back to on_loop(): it also runs the encoder,
+                # and while it waits here only the display timer keeps going. So never wait on a client
+                # longer than REQUEST_TIMEOUT, never let a bad request escape (that used to reset the
+                # clock), and always close the connection (lwIP on the Pico has room for only five).
+                try:
+                    handle_connection(conn, get_clock_values, update_colors, play_rainbow, send_message, seconds_style)
+                except Exception as e:
+                    print(f"Error handling request: {e}")
+                    log.log_exception(e, fatal=False)
+                finally:
+                    conn.close()
 
         on_loop()
         time.sleep(0.01)
-        
+
+def handle_connection(conn, get_clock_values, update_colors, play_rainbow, send_message, seconds_style):
+    conn.settimeout(REQUEST_TIMEOUT)  # blocking, but bounded: recv and the writes in send_data give up after this long
+
+    try:
+        request = conn.recv(1024)
+    except OSError as e:
+        print(f"No request received: {e}")  # the client connected but sent nothing in time, or went away
+        return
+    if not request:
+        print("Client closed the connection without a request.")
+        return
+
+    digit_color, colon_color, seconds_color, ampm_color, brightness, time_string, time_object = get_clock_values()
+    current_values = {
+        "digit_color": digit_color,
+        "colon_color": colon_color,
+        "seconds_color": seconds_color,
+        "ampm_color": ampm_color,
+        "brightness": str(brightness),
+    }
+    if b"GET /favicon.ico" in request:
+        handle_favicon(conn)
+    elif b"GET /styles.css" in request:
+        handle_css(conn)
+    
+    elif b"GET /scripts.js" in request:
+        handle_script(conn)
+    elif b"POST /submit" in request:
+        handle_submit(request, current_values, update_colors, time_object, conn)
+    elif b"POST /refresh_time" in request:
+        handle_refresh_time(request, current_values, time_object, conn)
+    elif b"POST /play_rainbow" in request:
+        handle_play_rainbow(conn, play_rainbow)
+    elif b"POST /seconds_style" in request:
+        handle_seconds_style(conn, seconds_style)
+    elif b"POST /get_time_check_records" in request:
+        handle_get_time_check_records(conn)
+    elif b"POST /get_power_records" in request:
+        handle_get_power_records(conn)
+    elif b"POST /get_error_log" in request:
+        handle_get_error_log(conn)
+    elif b"POST /send_message" in request:
+        handle_send_message(request, send_message, conn)
+    elif b"POST /get_device_info" in request:
+        handle_get_device_info(conn, wlan)
+    else:
+        # Anything else, including GET /, gets the page.
+        replacements = [
+            ("{{digit_color}}", rgb_to_hex(current_values["digit_color"])),
+            ("{{colon_color}}", rgb_to_hex(current_values["colon_color"])),
+            ("{{seconds_color}}", rgb_to_hex(current_values["seconds_color"])),
+            ("{{ampm_color}}", rgb_to_hex(current_values["ampm_color"])),
+            ("{{brightness}}", current_values["brightness"]),
+            ("{{h}}", time_object[0]),
+            ("{{m}}", time_object[1]),
+            ("{{s}}", time_object[2]),
+            ("{{am}}", time_object[3]),
+        ]
+
+        # Perform the replacements
+        rendered_html = html_page_body
+        for target, replacement in replacements:
+            rendered_html = rendered_html.replace(target, replacement)
+
+
+        response = b'HTTP/1.1 200 OK\n\n'
+
+        gc.collect()
+        send_data(conn, response)
+        gc.collect()
+        send_data(conn, html_page_head)
+        gc.collect()
+        send_data(conn, rendered_html)
+        gc.collect()
+        send_data(conn, html_page_script)
+        gc.collect()
+        conn.close()
+
 def send_data(conn, data):
     while data:
         try:
